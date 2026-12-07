@@ -3,18 +3,16 @@ package starter
 import (
 	"context"
 	"fmt"
-	"sync"
+
+	"golang.org/x/sync/errgroup"
 )
 
 type Starter struct {
-	recorder *errorRecorder
-	servers  []Server
+	servers []Server
 }
 
 func NewStarter() *Starter {
-	return &Starter{
-		recorder: newErrorRecorder(),
-	}
+	return &Starter{}
 }
 
 func (s *Starter) RegisterServer(server Server) {
@@ -22,54 +20,44 @@ func (s *Starter) RegisterServer(server Server) {
 }
 
 func (s *Starter) StartServers(ctx context.Context) error {
-	closableContext, cancel := context.WithCancel(ctx)
-	s.startServers(closableContext, cancel)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	if err := s.recorder.buildFromRecorded(); err != nil {
+	group, groupCtx := errgroup.WithContext(runCtx)
+
+	for _, server := range s.servers {
+		group.Go(serveFunc(cancel, server))
+		group.Go(shutdownFunc(groupCtx, server))
+	}
+
+	if err := group.Wait(); err != nil {
 		return fmt.Errorf("start servers: %w", err)
 	}
 
 	return nil
 }
 
-func (s *Starter) startServers(ctx context.Context, cancel context.CancelFunc) {
-	var wg sync.WaitGroup
-
-	const waitDelta = 2
-
-	for _, server := range s.servers {
-		wg.Add(waitDelta)
-
-		serveWithWgRelease := func(cancel context.CancelFunc, server Server) {
-			defer wg.Done()
-
-			s.serveWithCancelOnFinish(cancel, server)
+func serveFunc(cancel context.CancelFunc, server Server) func() error {
+	return func() error {
+		if err := server.Serve(); err != nil {
+			return fmt.Errorf("serve: %w", err)
 		}
-		go serveWithWgRelease(cancel, server)
 
-		shutdownWithWgRelease := func(ctx context.Context, server Server) {
-			defer wg.Done()
+		// A nil error does not cancel the errgroup context, so stop the other servers explicitly.
+		cancel()
 
-			s.shutdownOnClosedContext(ctx, server)
-		}
-		go shutdownWithWgRelease(ctx, server)
-	}
-
-	wg.Wait()
-}
-
-func (s *Starter) shutdownOnClosedContext(ctx context.Context, server Server) {
-	<-ctx.Done()
-
-	if err := server.Shutdown(); err != nil {
-		s.recorder.record(err)
+		return nil
 	}
 }
 
-func (s *Starter) serveWithCancelOnFinish(cancel context.CancelFunc, server Server) {
-	defer cancel()
+func shutdownFunc(ctx context.Context, server Server) func() error {
+	return func() error {
+		<-ctx.Done()
 
-	if err := server.Serve(); err != nil {
-		s.recorder.record(err)
+		if err := server.Shutdown(); err != nil {
+			return fmt.Errorf("shutdown: %w", err)
+		}
+
+		return nil
 	}
 }
